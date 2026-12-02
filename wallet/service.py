@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from . import db
 
-MAX_AMOUNT = 10_000_000_00
+MAX_AMOUNT = 1_000_000_000
 MAX_BALANCE = (1 << 63) - 1
 
 
@@ -141,7 +141,8 @@ def run_movement(conn, path, body, key, move):
         result = response = move()
         status = 201
     except InsufficientFunds as error:
-        # A refused conditional debit changes zero rows, so only the response commits.
+        # Return the refusal so the transaction can commit its stored idempotency response.
+        # Raising it here would roll back that response.
         result = InsufficientFunds(str(error))
         response = {"error": {"code": error.code, "message": str(error)}}
         status = 409
