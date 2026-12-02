@@ -1,3 +1,5 @@
+import hashlib
+import json
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -85,6 +87,72 @@ def record(conn, kind, from_id, to_id, amount):
     return transaction_id
 
 
+def deposit(conn, account_id, amount):
+    account(conn, account_id)
+    credit(conn, account_id, amount)
+    transaction_id = record(conn, "deposit", None, account_id, amount)
+    return {"transaction_id": transaction_id, "account": account(conn, account_id)}
+
+
+def transfer(conn, from_id, to_id, amount):
+    account(conn, from_id)
+    account(conn, to_id)
+    # The database checks the available funds in the debit itself.
+    debit = conn.execute(
+        "UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?",
+        (amount, from_id, amount),
+    )
+    if debit.rowcount == 0:
+        balance = account(conn, from_id)["balance"]
+        raise InsufficientFunds(
+            f"Account {from_id} has {balance} paise; transfer needs {amount}."
+        )
+    credit(conn, to_id, amount)
+    transaction_id = record(conn, "transfer", from_id, to_id, amount)
+    return {
+        "transaction_id": transaction_id,
+        "from_account": account(conn, from_id),
+        "to_account": account(conn, to_id),
+        "amount": amount,
+    }
+
+
+def run_movement(conn, path, body, key, move):
+    if key is None:
+        return move()
+    if not isinstance(key, str) or len(key) > 100:
+        raise ValidationError("Idempotency key must be a string of at most 100 characters.")
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    request_hash = hashlib.sha256(f"POST\n{path}\n{canonical}".encode()).hexdigest()
+    # The caller holds the write lock through lookup, movement and response storage.
+    stored = conn.execute(
+        "SELECT request_hash, status_code, response_body FROM idempotency_keys WHERE key = ?",
+        (key,),
+    ).fetchone()
+    if stored is not None:
+        if stored["request_hash"] != request_hash:
+            raise IdempotencyConflict("Idempotency key was already used for a different request.")
+        response = json.loads(stored["response_body"])
+        if stored["status_code"] == 409:
+            return InsufficientFunds(response["error"]["message"])
+        return response
+
+    try:
+        result = response = move()
+        status = 201
+    except InsufficientFunds as error:
+        # A refused conditional debit changes zero rows, so only the response commits.
+        result = InsufficientFunds(str(error))
+        response = {"error": {"code": error.code, "message": str(error)}}
+        status = 409
+    conn.execute(
+        """INSERT INTO idempotency_keys (key, request_hash, status_code, response_body, created_at)
+           VALUES (?, ?, ?, ?, ?)""",
+        (key, request_hash, status, json.dumps(response), now()),
+    )
+    return result
+
+
 class Wallet:
     def __init__(self, path):
         self.path = path
@@ -106,42 +174,30 @@ class Wallet:
         with closing(db.connect(self.path)) as conn:
             return account(conn, account_id)
 
-    def deposit(self, account_id, amount):
+    def deposit(self, account_id, amount, idempotency_key=None):
         validate_account_id(account_id)
         validate_amount(amount)
         with write_transaction(self.path) as conn:
-            account(conn, account_id)
-            credit(conn, account_id, amount)
-            transaction_id = record(conn, "deposit", None, account_id, amount)
-            return {"transaction_id": transaction_id, "account": account(conn, account_id)}
+            return run_movement(
+                conn, f"/accounts/{account_id}/deposits", {"amount": amount},
+                idempotency_key, lambda: deposit(conn, account_id, amount),
+            )
 
-    def transfer(self, from_id, to_id, amount):
+    def transfer(self, from_id, to_id, amount, idempotency_key=None):
         validate_account_id(from_id)
         validate_account_id(to_id)
         validate_amount(amount)
         if from_id == to_id:
             raise ValidationError("Source and destination must differ.", "SAME_ACCOUNT")
+        body = {"from_account_id": from_id, "to_account_id": to_id, "amount": amount}
         with write_transaction(self.path) as conn:
-            account(conn, from_id)
-            account(conn, to_id)
-            # The database checks the available funds in the debit itself.
-            debit = conn.execute(
-                "UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?",
-                (amount, from_id, amount),
+            result = run_movement(
+                conn, "/transfers", body, idempotency_key,
+                lambda: transfer(conn, from_id, to_id, amount),
             )
-            if debit.rowcount == 0:
-                balance = account(conn, from_id)["balance"]
-                raise InsufficientFunds(
-                    f"Account {from_id} has {balance} paise; transfer needs {amount}."
-                )
-            credit(conn, to_id, amount)
-            transaction_id = record(conn, "transfer", from_id, to_id, amount)
-            return {
-                "transaction_id": transaction_id,
-                "from_account": account(conn, from_id),
-                "to_account": account(conn, to_id),
-                "amount": amount,
-            }
+        if isinstance(result, InsufficientFunds):
+            raise result
+        return result
 
     def list_transactions(self, account_id):
         validate_account_id(account_id)
