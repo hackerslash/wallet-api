@@ -1,102 +1,65 @@
-# Wallet API
+# 💰 Wallet API
 
-A small Python 3.10+ HTTP service for creating accounts, depositing paise and transferring money.
-SQLite keeps account balances, a movement ledger and idempotency responses across restarts.
+[![CI](https://github.com/hackerslash/wallet-api/actions/workflows/ci.yml/badge.svg)](https://github.com/hackerslash/wallet-api/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
+![Storage](https://img.shields.io/badge/storage-SQLite-003B57)
+
+A small HTTP wallet service. Accounts hold an integer balance in paise; money moves by deposit and transfer, never below zero. Standard library only, SQLite on disk, idempotent writes.
 
 ## Run it
 
 ```sh
-python3 -m unittest -v
-python3 -m wallet --port 8000
+python3 -m unittest -v          # 15 tests
+python3 -m wallet --port 8000   # serves on 127.0.0.1, data in wallet.db
 ```
 
-In a second terminal, run this curl walkthrough. It extracts the two IDs with Python's standard library. The output lines show the JSON body and HTTP status.
-
 ```sh
-BASE=${BASE:-http://127.0.0.1:8000}
-post() {
-  curl -sS -w '\n%{http_code}\n' -H 'Content-Type: application/json' "$@"
-}
-account_id() {
-  python3 -c 'import json, sys; print(json.loads(sys.stdin.readline())["id"])'
-}
-
-asha=$(post -d '{"owner":"Asha"}' "$BASE/accounts")
-dev=$(post -d '{"owner":"Dev"}' "$BASE/accounts")
-printf '%s\n' "$asha" "$dev"
-a=$(printf '%s\n' "$asha" | account_id)
-b=$(printf '%s\n' "$dev" | account_id)
-post -d '{"amount":10000}' "$BASE/accounts/$a/deposits"
-
-move() {
-  amount=$1
-  shift
-  post -d "{\"from_account_id\":\"$a\",\"to_account_id\":\"$b\",\"amount\":$amount}" \
-    "$@" "$BASE/transfers"
-}
-key="walkthrough-$a"
-move 3000 -H "Idempotency-Key: $key"
-move 8000
-move 3000 -H "Idempotency-Key: $key"
+B=http://127.0.0.1:8000
+a=$(curl -s -d '{"owner":"Asha"}' $B/accounts | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+b=$(curl -s -d '{"owner":"Dev"}'  $B/accounts | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+curl -s -d '{"amount":10000}' $B/accounts/$a/deposits
+curl -s -H 'Idempotency-Key: t1' -d "{\"from_account_id\":\"$a\",\"to_account_id\":\"$b\",\"amount\":3000}" $B/transfers  # 201
+curl -s -H 'Idempotency-Key: t1' -d "{\"from_account_id\":\"$a\",\"to_account_id\":\"$b\",\"amount\":3000}" $B/transfers  # same 201, no second move
+curl -s -d "{\"from_account_id\":\"$a\",\"to_account_id\":\"$b\",\"amount\":8000}" $B/transfers                           # 409 INSUFFICIENT_FUNDS
+curl -s $B/accounts/$a                                                                                                      # balance 7000
 ```
 
 ## API
 
-| Method | Path | JSON request fields | Success |
+| Method | Path | Body | Success |
 |---|---|---|---|
 | POST | `/accounts` | `owner` | 201 account |
 | GET | `/accounts/{id}` | | 200 account with balance |
-| POST | `/accounts/{id}/deposits` | `amount` | 201 transaction ID and updated account |
-| POST | `/transfers` | `from_account_id`, `to_account_id`, `amount` | 201 transaction ID, both updated accounts and amount |
-| GET | `/accounts/{id}/transactions` | | 200 ledger rows, newest first |
-| GET | `/health` | | 200 `{"status":"ok"}` |
+| POST | `/accounts/{id}/deposits` | `amount` | 201 transaction + account |
+| POST | `/transfers` | `from_account_id`, `to_account_id`, `amount` | 201 transaction + both accounts |
+| GET | `/accounts/{id}/transactions` | | 200 ledger, newest first |
+| GET | `/health` | | 200 |
 
-POST requests take JSON objects with the listed fields and a 10 KB body limit. Deposits and transfers accept an optional `Idempotency-Key` up to 100 characters. Errors use `{"error":{"code":"…","message":"…"}}`.
-
-| Status | Codes |
-|---|---|
-| 400 | `INVALID_REQUEST`, `INVALID_AMOUNT`, `SAME_ACCOUNT` |
-| 404 | `ACCOUNT_NOT_FOUND`, `NOT_FOUND` |
-| 409 | `INSUFFICIENT_FUNDS` |
-| 422 | `IDEMPOTENCY_KEY_REUSED` |
-| 500 | `INTERNAL` |
+Deposits and transfers take an optional `Idempotency-Key` header (≤100 chars). Errors are `{"error":{"code","message"}}`: 400 `INVALID_REQUEST`/`INVALID_AMOUNT`/`SAME_ACCOUNT`, 404 `ACCOUNT_NOT_FOUND`/`NOT_FOUND`, 409 `INSUFFICIENT_FUNDS`, 422 `IDEMPOTENCY_KEY_REUSED`.
 
 ## How correctness is guaranteed
 
-- Amounts are integer paise from 1 to 1,000,000,000 inclusive. The service rejects booleans, strings and fractional numbers.
-- `BEGIN IMMEDIATE` takes SQLite's write lock before the operation. A conditional `UPDATE … WHERE balance >= amount` checks and debits in one statement. `CHECK (balance >= 0)` also protects the database.
-- A successful movement, its append-only ledger row and any cached response commit together. A crash cannot persist only some of those writes.
-- Deposits increase total balances and total deposits by the same amount. Transfers only redistribute balances. The tests check `sum(balances) == sum(deposits)`.
+- **Integer paise only.** Amounts are 1 to 1,000,000,000; floats, strings and booleans are rejected.
+- **No overdraft, even under races.** `BEGIN IMMEDIATE` takes the write lock, and `UPDATE … WHERE balance >= amount` checks and debits in one statement. `CHECK (balance >= 0)` backs it up.
+- **All or nothing.** The balance change, its ledger row and the stored idempotency response commit in one transaction.
+- **Idempotency.** A replayed key returns the stored response, including a refusal, so a retry after a top-up can't move money. The same key with a different body returns 422.
 
 ## How I checked my work
 
-- Service tests cover successful, refused and exact-balance transfers, input validation, ledger ordering, idempotency and reopening the database.
-- Concurrency tests reconcile 2,000 transfer attempts with ledger IDs and amounts, race ten debits against a 100-paise balance, and retry one idempotent transfer from ten threads.
-- HTTP tests use a real server on an ephemeral port. They exercise the full flow, invalid bodies, missing routes and accounts, and identical replay bodies and statuses.
-
-All 15 tests passed on five consecutive runs.
-
-Every run also reported three successes and seven refusals in the double-spend test, and ten identical responses for one ledger entry in the concurrent retry test.
-
-## Decisions and trade-offs
-
-The standard library keeps setup to one command with no install. SQLite gives file persistence, and a single writer is acceptable for this exercise. An idempotency key remembers an insufficient-funds refusal so a retry cannot start moving money after a top-up. HTTP 409 expresses a conflict with the account's current balance. Random UUIDs make account IDs hard to guess.
+- **Service tests:** success, refusal (both balances unchanged), exact balance, validation, idempotency, reopening the database.
+- **Concurrency tests:** 2,000 random transfers from 20 threads reconcile with the ledger and conserve the total; ten racing 30-paise debits on 100 paise give exactly 3 successes; ten threads retrying one key make one transfer.
+- **HTTP tests:** a real server on an ephemeral port, covering the full flow, bad bodies and replays.
+- **Mutation checks:** removing the overdraft guard, replacing the atomic debit with read-then-write, or dropping `BEGIN IMMEDIATE` each makes the tests fail.
 
 ## What I'd change
 
-Move to Postgres with a double-entry ledger. A transfer would append one debit and one credit, with balances derived from or reconciled against those entries. Use `SELECT … FOR UPDATE` and lock accounts in ascending ID order to avoid deadlocks.
+Move to Postgres with a double-entry ledger: each transfer appends a debit and a credit, and balances are derived from or reconciled against them. Lock accounts with `SELECT … FOR UPDATE` in ascending ID order to avoid deadlocks.
 
-## Known limitations
-
-The API listens on loopback and has no authentication. Anyone with access to the API can move money between known accounts. Idempotency keys are global and never expire. The service supports one currency, SQLite allows one writer at a time, and transaction lists have no pagination.
+**Known limits:** loopback only, no auth; idempotency keys are global and never expire; one currency; SQLite allows one writer at a time; no pagination.
 
 ## How I used Codex
 
-I wrote a detailed spec before involving Codex: stdlib only, SQLite, integer paise, an atomic conditional debit, idempotency stored in the same transaction, and the exact tests I wanted.
-Codex proposed a short plan that followed the spec and built it. Its only addition was `tests/__init__.py` so test discovery works on Python 3.10.
-I then checked the result myself: I broke the debit and locking on purpose to confirm the concurrency tests fail, and probed the HTTP layer with bad input.
-That review led me to trim the README and clarify why `run_movement` returns the refusal instead of raising it.
+I wrote a detailed spec first: stdlib only, SQLite, integer paise, an atomic conditional debit, idempotency stored in the same transaction, and the exact tests I wanted. Codex proposed a short plan that followed it and built it; its only addition was `tests/__init__.py` so discovery works on Python 3.10. I then checked the result myself with the mutation checks and bad-input probes above, which led to trimming this README and clarifying why `run_movement` returns a refusal instead of raising it.
 
-## Time spent / where I stopped
-
-30 minutes through implementation and local verification. Stopped after the documented HTTP walkthrough and the service, concurrency and API checks.
+**Time spent:** about 30 minutes, finished.
