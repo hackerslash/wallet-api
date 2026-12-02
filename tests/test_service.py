@@ -109,3 +109,15 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(len(self.wallet.list_transactions(self.asha)), 1)
         with self.assertRaises(IdempotencyConflict):
             self.wallet.deposit(self.dev, 3000, "deposit")
+
+    def test_survives_reopen(self):
+        deposit = self.wallet.deposit(self.asha, 8000, "funding")
+        self.wallet.transfer(self.asha, self.dev, 3000)
+        ids = (self.asha, self.dev)
+        balances = [self.wallet.get_account(account_id) for account_id in ids]
+        ledger = [self.wallet.list_transactions(account_id) for account_id in ids]
+        del self.wallet
+        self.wallet = Wallet(self.path)
+        self.assertEqual([self.wallet.get_account(account_id) for account_id in ids], balances)
+        self.assertEqual([self.wallet.list_transactions(account_id) for account_id in ids], ledger)
+        self.assertEqual(self.wallet.deposit(self.asha, 8000, "funding"), deposit)
