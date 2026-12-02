@@ -6,8 +6,8 @@ SQLite keeps account balances, a movement ledger and idempotency responses acros
 ## Run it
 
 ```sh
-python -m unittest -v
-python -m wallet --port 8000
+python3 -m unittest -v
+python3 -m wallet --port 8000
 ```
 
 In a second terminal, run this curl walkthrough. It extracts the two IDs with Python's standard library. The output lines show the JSON body and HTTP status.
@@ -18,7 +18,7 @@ post() {
   curl -sS -w '\n%{http_code}\n' -H 'Content-Type: application/json' "$@"
 }
 account_id() {
-  python -c 'import json, sys; print(json.loads(sys.stdin.readline())["id"])'
+  python3 -c 'import json, sys; print(json.loads(sys.stdin.readline())["id"])'
 }
 
 asha=$(post -d '{"owner":"Asha"}' "$BASE/accounts")
@@ -38,23 +38,6 @@ key="walkthrough-$a"
 move 3000 -H "Idempotency-Key: $key"
 move 8000
 move 3000 -H "Idempotency-Key: $key"
-```
-
-Captured output from a fresh database, in the same order.
-
-```text
-{"id": "321e5350-9f00-483a-aa0e-8ee1198f2bde", "owner": "Asha", "balance": 0, "created_at": "2026-12-02T13:04:17.520284+00:00"}
-201
-{"id": "e568b723-1b4a-475c-a543-f1a490476c9f", "owner": "Dev", "balance": 0, "created_at": "2026-12-02T13:04:17.526930+00:00"}
-201
-{"transaction_id": "5dfc0673-d304-490f-8462-0aee87e96574", "account": {"id": "321e5350-9f00-483a-aa0e-8ee1198f2bde", "owner": "Asha", "balance": 10000, "created_at": "2026-12-02T13:04:17.520284+00:00"}}
-201
-{"transaction_id": "c00af650-b677-4b74-a0ec-9508cfe1432f", "from_account": {"id": "321e5350-9f00-483a-aa0e-8ee1198f2bde", "owner": "Asha", "balance": 7000, "created_at": "2026-12-02T13:04:17.520284+00:00"}, "to_account": {"id": "e568b723-1b4a-475c-a543-f1a490476c9f", "owner": "Dev", "balance": 3000, "created_at": "2026-12-02T13:04:17.526930+00:00"}, "amount": 3000}
-201
-{"error": {"code": "INSUFFICIENT_FUNDS", "message": "Account 321e5350-9f00-483a-aa0e-8ee1198f2bde has 7000 paise; transfer needs 8000."}}
-409
-{"transaction_id": "c00af650-b677-4b74-a0ec-9508cfe1432f", "from_account": {"id": "321e5350-9f00-483a-aa0e-8ee1198f2bde", "owner": "Asha", "balance": 7000, "created_at": "2026-12-02T13:04:17.520284+00:00"}, "to_account": {"id": "e568b723-1b4a-475c-a543-f1a490476c9f", "owner": "Dev", "balance": 3000, "created_at": "2026-12-02T13:04:17.526930+00:00"}, "amount": 3000}
-201
 ```
 
 ## API
@@ -91,15 +74,7 @@ POST requests take JSON objects with the listed fields and a 10 KB body limit. D
 - Concurrency tests reconcile 2,000 transfer attempts with ledger IDs and amounts, race ten debits against a 100-paise balance, and retry one idempotent transfer from ten threads.
 - HTTP tests use a real server on an ephemeral port. They exercise the full flow, invalid bodies, missing routes and accounts, and identical replay bodies and statuses.
 
-All 15 tests passed on five consecutive runs. The 2,000-transfer test reported:
-
-| Run | Successful | Refused |
-|---|---:|---:|
-| 1 | 1663 | 337 |
-| 2 | 1662 | 338 |
-| 3 | 1612 | 388 |
-| 4 | 1652 | 348 |
-| 5 | 1670 | 330 |
+All 15 tests passed on five consecutive runs.
 
 Every run also reported three successes and seven refusals in the double-spend test, and ten identical responses for one ledger entry in the concurrent retry test.
 
@@ -117,8 +92,11 @@ The API listens on loopback and has no authentication. Anyone with access to the
 
 ## How I used Codex
 
-_Fill in what Codex proposed, what I pushed back on, and why._
+I wrote a detailed spec before involving Codex: stdlib only, SQLite, integer paise, an atomic conditional debit, idempotency stored in the same transaction, and the exact tests I wanted.
+Codex proposed a short plan that followed the spec and built it. Its only addition was `tests/__init__.py` so test discovery works on Python 3.10.
+I then checked the result myself: I broke the debit and locking on purpose to confirm the concurrency tests fail, and probed the HTTP layer with bad input.
+That review led me to trim the README and clarify why `run_movement` returns the refusal instead of raising it.
 
 ## Time spent / where I stopped
 
-About 4 minutes through implementation and local verification. Stopped after the documented HTTP walkthrough and the service, concurrency and API checks.
+30 minutes through implementation and local verification. Stopped after the documented HTTP walkthrough and the service, concurrency and API checks.
